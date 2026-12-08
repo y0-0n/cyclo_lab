@@ -20,6 +20,7 @@ import torch
 
 from ..core.motion import MotionLib
 from ..core.rotations import quat_to_mat
+from ..largebox_tracking import BOX_FEATURE_SIZE, box_features
 
 
 class IsaacMotionLib(MotionLib):
@@ -38,3 +39,17 @@ class IsaacMotionLib(MotionLib):
         self.clip_id = torch.bucketize(frames, reference.motion_ends, right=True)
         p, q, v, w = reference.body_state(frames)
         self.body_p, self.body_R, self.body_v, self.body_w = p, quat_to_mat(q), v, w
+        if hasattr(reference, "object_state"):
+            self.object_state = reference.object_state
+
+
+class LargeboxMotionLib(IsaacMotionLib):
+    def goal_dim(self, K):
+        return super().goal_dim(K) + K * BOX_FEATURE_SIZE
+
+    def goal(self, f, K):
+        future = self.future_frames(f, K)
+        target = tuple(value[future] for value in self.object_state)
+        box = box_features(self.root_p[f, None], self.root_R[f, None], target)
+        # Preserve the robot goal block and its reference-action skip offset.
+        return torch.cat((super().goal(f, K), box.flatten(-2)), dim=-1)

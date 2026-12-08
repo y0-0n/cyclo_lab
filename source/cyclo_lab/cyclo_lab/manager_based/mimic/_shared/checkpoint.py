@@ -160,7 +160,7 @@ def save(runner, output, motions, *, task=None, task_motions=None):
     else:
         for key in ("enc_hidden", "dec_hidden", "wm_hidden"):
             cfg[key] = ",".join(map(str, cfg[key]))
-        cfg.update(pi_lr_mult=4.0, wm_mirror=0.5)
+        cfg.update(pi_lr_mult=4.0, wm_mirror=0.0 if getattr(runner, "track_largebox", False) else 0.5)
         local["decay_start"] = runner.decay_start
         bundle.update(
             args=cfg, iteration=step, wm=runner.dynamics.state_dict(),

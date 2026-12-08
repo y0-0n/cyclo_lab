@@ -52,18 +52,19 @@ class FlatPolicy(nn.Module):
 def actor_contract(runner, encoder):
     n = runner.bridge.num_actions
     cfg = runner.cfg
+    track_largebox = getattr(runner, "track_largebox", False)
     from .observation_spec import observation_config
 
     return {
         "blinkmimic": dict(
-            schema="cyclo.blinkmimic.csv.v1",
-            **observation_config(cfg.hist, cfg.goal_frames, n),
+            schema="cyclo.blinkmimic.g1_largebox.v1" if track_largebox else "cyclo.blinkmimic.csv.v1",
+            **observation_config(cfg.hist, cfg.goal_frames, n, track_largebox=track_largebox),
             input_name="observations",
             normalization_in_onnx=True,
             reference_skip_in_onnx=cfg.pi_ref_skip,
             imu_frame="pelvis",
             motion_fps=1 / runner.bridge.step_dt,
-            reference_velocity="central_difference",
+            reference_velocity="npz_link_origin" if track_largebox else "central_difference",
         )
     }
 

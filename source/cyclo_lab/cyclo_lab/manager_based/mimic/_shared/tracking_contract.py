@@ -77,13 +77,20 @@ def validate_native_cfg(cfg):
     if cfg.commands.reference_trajectory.anchor_body_name != "pelvis":
         raise ValueError("Motion tracking requires the pelvis anchor")
 
-    if list(cfg.commands.reference_trajectory.body_names) != list(BODIES):
+    bodies = BODIES
+    if getattr(cfg, "track_largebox", False):
+        from ..blinkmimic.config.g1_largebox.task_001 import TRACKED_BODIES
+
+        bodies = TRACKED_BODIES
+        if not cfg.compute_final_obs:
+            raise ValueError("Largebox tracking requires pre-reset terminal observations")
+    if list(cfg.commands.reference_trajectory.body_names) != list(bodies):
         raise ValueError(
-            "Tracked body order differs from the supported K1 reward contract"
+            "Tracked body order differs from the selected robot reward contract"
         )
     if cfg.actions.joint_pos.joint_names != [".*"]:
         raise ValueError(
-            "Native action order must cover all K1 joints in articulation order"
+            "Native action order must cover all robot joints in articulation order"
         )
     if cfg.actions.joint_pos.clip is not None:
         raise ValueError(

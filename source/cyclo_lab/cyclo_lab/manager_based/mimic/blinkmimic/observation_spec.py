@@ -69,7 +69,7 @@ def validate_field_dimensions(num_joints):
         raise ValueError(f"BlinkMimic field dimensions {actual} differ from upstream {expected}")
 
 
-def observation_config(history, future, num_joints):
+def observation_config(history, future, num_joints, *, track_largebox=False):
     """Describe the native actor input before ONNX normalization."""
     validate_field_dimensions(num_joints)
 
@@ -83,11 +83,19 @@ def observation_config(history, future, num_joints):
             for field in fields
         }
 
-    sensor = terms(observation_fields(num_joints), history)
-    goal = terms(goal_fields(num_joints))
+    box = (
+        ObservationField("largebox_pos_in_pelvis_frame", 3),
+        ObservationField("largebox_rot6d_in_pelvis_frame", 6),
+        ObservationField("largebox_lin_vel_in_pelvis_frame", 3),
+        ObservationField("largebox_ang_vel_in_pelvis_frame", 3),
+    ) if track_largebox else ()
+    sensor = terms((*observation_fields(num_joints), *box), history)
+    groups = [dict(layout="frame_major", terms=terms(goal_fields(num_joints)))]
+    if box:
+        groups.append(dict(layout="frame_major", terms=terms(box)))
     return dict(
         history=dict(layout="frame_major", terms=sensor),
         motion_goal=dict(
-            frames=future, stride=1, start_offset=1, groups=[dict(layout="frame_major", terms=goal)]
+            frames=future, stride=1, start_offset=1, groups=groups,
         ),
     )

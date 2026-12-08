@@ -23,7 +23,7 @@ __all__ = ["Runner", "restore_config", "configure_learner", "configure_environme
 
 
 def configure_environment(cfg, action, args):
-    if action != "train" and cfg.events.physics_material:
+    if action != "train" and getattr(cfg.events, "physics_material", None):
         cfg.events.physics_material.params["evaluation"] = True
         cfg.events.joint_home_offset_noise = None
         ref = cfg.commands.reference_trajectory

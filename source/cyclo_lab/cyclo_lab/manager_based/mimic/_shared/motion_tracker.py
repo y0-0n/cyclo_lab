@@ -27,6 +27,7 @@ from .. import REPO_ROOT
 
 def parse_cli(action, argv, *, family="supermimic"):
     from isaaclab.app import add_launcher_args
+    from isaaclab_rl.entrypoints.common import add_video_args
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--motion-file", nargs="+", type=Path)
@@ -60,6 +61,8 @@ def parse_cli(action, argv, *, family="supermimic"):
     parser.add_argument("--probe-report", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--eager", action="store_true", default=None)
     parser.add_argument("--headless", action="store_true")
+    if action == "play":
+        add_video_args(parser, action=action)
     add_launcher_args(parser)
     if "--physics" not in parser._option_string_actions:
         parser.add_argument("--physics", choices=("newton_mjwarp", "isaacsim_physx"))
@@ -85,6 +88,8 @@ def parse_cli(action, argv, *, family="supermimic"):
         parser.error("--resume and --world-model-checkpoint apply to training")
     if args.velocity_command and (action != "play" or args.encoder == "motion"):
         parser.error("--velocity-command requires velocity playback")
+    if getattr(args, "video", False) and (args.evaluate or args.probe_report):
+        parser.error("--video is available for playback without --evaluate or --probe-report")
     return args, overrides
 
 
@@ -145,7 +150,9 @@ def resolve_learner(settings, args, bundle, experiment, *, overrides=(), trainin
 
 
 def play(runner, args, encoder, motions):
-    viewer = runner.start_playback(encoder, args.velocity_command, motions)
+    viewer = None
+    if not (getattr(args, "video", False) and args.headless):
+        viewer = runner.start_playback(encoder, args.velocity_command, motions)
     limit = args.play_steps if viewer or args.play_steps is not None else 1_000_000
     steps = 0
     try:
@@ -190,7 +197,10 @@ def main(action, task, argv, *, family):
     import gymnasium as gym
     import torch
     from isaaclab.app import launch_simulation
-    from isaaclab_rl.entrypoints.common import show_run_summary, startup_screen
+    from isaaclab_rl.entrypoints.common import (
+        apply_video_recording, enable_cameras_for_video, pre_launch_video_config,
+        show_run_summary, startup_screen, video_playback_steps,
+    )
     from isaaclab_tasks.utils import resolve_task_config
     from cyclo_lab.manager_based.mimic._shared import checkpoint
     from cyclo_lab.manager_based.mimic._shared.training_loop import run_training_loop
@@ -221,10 +231,26 @@ def main(action, task, argv, *, family):
 
     args.task = task
     args.require_kit = True
+    if getattr(args, "video", False):
+        if (
+            getattr(cfg, "track_largebox", False)
+            and args.headless
+            and args.visualizer is None
+            and type(cfg.sim.physics).__module__.startswith("isaaclab_newton.")
+        ):
+            # Capture Newton poses directly on machines where Kit's RTX
+            # viewport cannot render the Newton scene in headless mode.
+            args.visualizer = ["newton_gl"]
+        enable_cameras_for_video(args)
+        pre_launch_video_config(cfg, args)
     with startup_screen(args, num_stages=3) as screen:
         show_run_summary(screen, args, cfg, library=family, action=action)
         screen.stage("Launching simulation")
         with launch_simulation(cfg, args):
+            if getattr(args, "video", False):
+                apply_video_recording(cfg, str(args.output or path.parent), args, subdir="play", checkpoint_path=str(path))
+                if args.play_steps is None:
+                    args.play_steps = video_playback_steps(args, cfg)
             screen.stage("Creating environment")
             env = gym.make(task, cfg=cfg)
             try:

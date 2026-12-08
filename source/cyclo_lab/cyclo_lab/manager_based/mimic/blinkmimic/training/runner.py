@@ -30,11 +30,22 @@ from ..core.kinematics import Kinematics
 from ..core.mirror import Mirror
 from ..core.motion import GOAL_Q_OFFSET
 from ..core.optim import MuonAdam
-from ..core.mdp import MDP, RewardCfg, flatten_state, inv_dim
+from ..core.mdp import MAX_STEP_REWARD, MDP, RewardCfg, flatten_state, inv_dim
 from ..core.networks import Critic, Policy, WorldModel
 from ..core.learner import PolicyLearner, PolicyUpdateCfg, WorldModelLearner
-from ..reference.motion import IsaacMotionLib
+from ..reference.motion import IsaacMotionLib, LargeboxMotionLib
+from ..largebox_tracking import MAX_BOX_TRACKING_SCORE
 from ..core.rotations import quat_to_mat
+from .largebox import (
+    BOX_ERROR_FLOOR,
+    BOX_STATE_SIZE,
+    LargeboxMDP,
+    LargeboxMotionBridge,
+    LargeboxReplayBuffer,
+    LargeboxWorldModel,
+    box_generalized_state,
+    pack_state,
+)
 
 
 @dataclass
@@ -76,10 +87,19 @@ class IsaacBlinkMimicRunner:
 
     def __init__(self, env, cfg):
         self.cfg, self.env = cfg, env
-        self.bridge = bridge = IsaacMotionBridge(env)
+        self.track_largebox = getattr(env.unwrapped.cfg, "track_largebox", False)
+        bridge_type = LargeboxMotionBridge if self.track_largebox else IsaacMotionBridge
+        self.bridge = bridge = bridge_type(env)
         self.device = bridge.device
-        self.metrics = EpisodeMetrics(bridge.env.num_envs, self.device, reward_scale=0.1)
-        self.motion = IsaacMotionLib(bridge)
+        reward_options = {}
+        self.reward_scale = MAX_STEP_REWARD
+        if self.track_largebox:
+            box_weight = bridge.env.cfg.rewards.object_tracking.weight
+            reward_options = dict(box_reward_weight=box_weight, step_dt=bridge.step_dt)
+            self.reward_scale += box_weight * MAX_BOX_TRACKING_SCORE * bridge.step_dt
+        self.metrics = EpisodeMetrics(bridge.env.num_envs, self.device, reward_scale=self.reward_scale)
+        motion_type = LargeboxMotionLib if self.track_largebox else IsaacMotionLib
+        self.motion = motion_type(bridge)
         self.sampler = None
         if hasattr(bridge.env, "encoder_bias"):
             from .reset_sampling import BlinkResetSampler
@@ -91,10 +111,11 @@ class IsaacBlinkMimicRunner:
         self.xi = default.new_zeros(bridge.env.num_envs, 1 + joints + 3)
         reward_cfg = RewardCfg(term_height=bridge.anchor_pos_threshold, term_tilt=bridge.anchor_ori_threshold,
                                foot_contact_z=bridge.env.cfg.foot_contact_z)
-        self.mdp = MDP(Kinematics(bridge), self.motion, default, self.xi.shape[-1], cfg=reward_cfg)
+        mdp_type = LargeboxMDP if self.track_largebox else MDP
+        self.mdp = mdp_type(Kinematics(bridge), self.motion, default, self.xi.shape[-1], cfg=reward_cfg, **reward_options)
         self.mdp.feet = [bridge.fk.body_names.index(side + "_ankle_roll_link") for side in ("left", "right")]
         self.motion.set_ref_contact(self.mdp.feet)
-        self.mirror = Mirror(
+        self.mirror = None if self.track_largebox else Mirror(
             bridge.robot,
             {"joint_offset": slice(1, joints + 1), "com": slice(joints + 1, joints + 4)},
             self.device,
@@ -111,7 +132,8 @@ class IsaacBlinkMimicRunner:
             dec_hidden=cfg.dec_hidden,
             ref_skip=skip,
         ).to(self.device)
-        self.dynamics = WorldModel(
+        dynamics_type = LargeboxWorldModel if self.track_largebox else WorldModel
+        self.dynamics = dynamics_type(
             joints,
             self.xi.shape[-1],
             hidden=cfg.wm_hidden,
@@ -136,7 +158,8 @@ class IsaacBlinkMimicRunner:
             ),
             "critic": torch.optim.Adam(self.critic.parameters(), lr=cfg.lr),
         }
-        self.buffer = ReplayBuffer(
+        buffer_type = LargeboxReplayBuffer if self.track_largebox else ReplayBuffer
+        self.buffer = buffer_type(
             cfg.buffer_steps, bridge.env.num_envs, self.device, joints, self.xi.shape[-1]
         )
         self.wm_learner = WorldModelLearner(
@@ -144,6 +167,9 @@ class IsaacBlinkMimicRunner:
             num_joints=joints, window=cfg.wm_window, batch_size=cfg.wm_batch,
             mirror=self.mirror, mirror_fraction=0.5,
         )
+        if self.track_largebox:
+            floor = self.wm_learner.error_floor
+            self.wm_learner.error_floor = torch.cat((floor, floor.new_tensor(BOX_ERROR_FLOOR)))
         self.policy_learner = PolicyLearner(
             PolicyUpdateCfg(
                 hist=cfg.hist, goal_frames=cfg.goal_frames, horizon=cfg.horizon,
@@ -169,14 +195,17 @@ class IsaacBlinkMimicRunner:
         if x is None:
             x = self.bridge.generalized_state()
         n = self.bridge.num_actions
-        return (
+        robot = (
             x[:, :3],
             quat_to_mat(x[:, 3:7]),
             x[:, 7 + n : 10 + n],
             x[:, 10 + n : 13 + n],
             x[:, 7 : 7 + n],
-            x[:, 13 + n :],
+            x[:, 13 + n : 13 + 2 * n],
         )
+        if self.track_largebox:
+            return pack_state(robot, box_generalized_state(x[:, -BOX_STATE_SIZE:]))
+        return robot
 
     @torch.no_grad()
     def step(self, training):
@@ -202,6 +231,10 @@ class IsaacBlinkMimicRunner:
         if training:
             action = (action + torch.randn_like(action) * self.cfg.action_noise).clamp(-20, 20)
         resets = self.bridge.reset_counts()
+        if self.track_largebox and training:
+            # Isaac reuses its extras dict. An earlier terminal observation
+            # cannot label a new transition.
+            env.extras.pop("final_obs", None)
         _, reward, term, trunc, extras = self.env.step(action)
         done = term | trunc | (self.bridge.reset_counts() != resets)
         if training:
@@ -214,13 +247,16 @@ class IsaacBlinkMimicRunner:
                 next_frame = (f + 1).minimum(self.motion.clip_end[self.motion.clip_id[f]])
                 reward = self.mdp.reward(after, next_frame, action, self.previous)
                 self.sampler.record(f, reward, term, done, self.steps)
-            self.mean_step_reward = reward.mean() / 0.1
+            self.mean_step_reward = reward.mean() / self.reward_scale
             if done.any():
-                normalized = (self.metrics.returns + reward) / ((self.steps + 1) * 0.1)
+                normalized = (self.metrics.returns + reward) / ((self.steps + 1) * self.reward_scale)
                 self.recent_tracking = float(normalized[done].mean())
             self.metrics.record(reward, done, terminated=term)
             wm = self.dynamics
-            valid = (~done | captured) & torch.isfinite(flatten_state(after)).all(-1)
+            target = flatten_state(after)
+            terminal_target = (term | trunc) & captured if self.track_largebox else captured
+            target_available = ~done | terminal_target
+            valid = target_available & torch.isfinite(target).all(-1)
             if valid.any():
                 wm.in_norm.update(
                     wm.inputs(state, action, self.previous, self.normalized_context(self.xi))[valid]
@@ -230,7 +266,7 @@ class IsaacBlinkMimicRunner:
             self.buffer.add(
                 dict(
                     s=flatten_state(state),
-                    s1=flatten_state(after),
+                    s1=target.masked_fill(~valid[:, None], torch.nan) if self.track_largebox else target,
                     a=action,
                     a_prev=self.previous,
                     xi=self.xi,
@@ -324,7 +360,9 @@ class IsaacBlinkMimicRunner:
         # Collectors without terminal observations cannot train on the reset transition.
         wm_start = time.perf_counter()
         world_results = [
-            self.wm_learner.update(self.buffer, exclude_cuts=self.sampler is None, check_finite=True)
+            self.wm_learner.update(
+                self.buffer, exclude_cuts=self.sampler is None and not self.track_largebox, check_finite=True,
+            )
             for _ in range(self.cfg.wm_batches)
         ]
         wm_loss, wm_error = torch.stack([torch.stack(result) for result in world_results]).mean(0).tolist()
@@ -339,7 +377,7 @@ class IsaacBlinkMimicRunner:
             "Loss/value_function": value_loss.item(),
             "Policy/gradient_norm": grad_norm.item(),
             "BlinkMimic/nonfinite_updates": self.policy_learner.nonfinite.item(),
-            "BlinkMimic/imagined_reward": reward.item(),
+            "BlinkMimic/imagined_reward": reward.item() * MAX_STEP_REWARD / self.reward_scale,
             "BlinkMimic/imagined_survival": survival.item(),
             "Loss/learning_rate": lr,
             "Loss/policy_learning_rate": self.optimizers["actor"].param_groups[0]["lr"],
