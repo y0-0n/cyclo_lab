@@ -1,0 +1,11 @@
+<mujoco model="OMOMO largebox visual">
+  <asset>
+    <mesh name="largebox_visual_mesh" file="../assets/omomo/largebox.obj"/>
+  </asset>
+  <worldbody>
+    <body name="largebox_visual" mocap="true" pos="0 0 -10">
+      <geom name="largebox_visual_geom" type="mesh" mesh="largebox_visual_mesh"
+            contype="0" conaffinity="0" rgba="0.58 0.72 0.92 0.9"/>
+    </body>
+  </worldbody>
+</mujoco>
