@@ -72,6 +72,22 @@ Docker installation provides a consistent environment with all dependencies pre-
 <details>
 <summary>Reinforcement learning</summary>
 
+**Unitree G1 29-DoF flat-ground velocity tracking**
+
+Run from the repository root inside the Cyclo Lab container. The task loads the
+local `g1_29dof.xml` and its meshes into Isaac Sim PhysX. It trains an RSL-RL PPO
+policy to track forward, lateral, and yaw velocity commands.
+
+```bash
+# Check environment initialization and run one PPO iteration.
+python scripts/reinforcement_learning/rsl_rl/train.py \
+    --task Cyclo-Velocity-Flat-G1-29DoF-v0 --num_envs=16 --max_iterations=1 --headless
+
+# Train the policy.
+python scripts/reinforcement_learning/rsl_rl/train.py \
+    --task Cyclo-Velocity-Flat-G1-29DoF-v0 --num_envs=1024 --headless
+```
+
 **OMY Reach Task**
 
 ```bash
